@@ -67,6 +67,7 @@ app.use(express.static('public'));
 const ROLES = { employe: '1523313605645303919', client: '1403430676056768694', membre: '1329493010039439360', technique: '1527078794794500116' };
 const REDIRECT = `${BASE}/auth/discord/return`;
 app.get('/auth/discord', (req, res) => {
+  if (req.session.uid && req.session.level) return res.redirect(req.session.cid ? '/tableau.html' : '/selection.html');
   req.session.state = randomBytes(16).toString('hex');
   res.redirect('https://discord.com/oauth2/authorize?' + new URLSearchParams({
     client_id: env.DISCORD_CLIENT_ID, response_type: 'code', scope: 'identify guilds.members.read', redirect_uri: REDIRECT, state: req.session.state }));

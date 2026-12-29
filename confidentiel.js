@@ -25,7 +25,7 @@ export default function confidentiel({ db, must, log, wrap, auth }) {
   };
   r.get('/', wrap(async (req, res) => {
     const uid = req.session.uid, direction = await isDirection(uid, req.pro);
-    let q = db.from('confidential_conversations').select('*, users!owner_id(discord_id, characters(first_name,last_name,status), employees(display_name,active))').order('updated_at', { ascending: false });
+    let q = db.from('confidential_conversations').select('*, users!owner_id(discord_id, characters!characters_user_id_fkey(first_name,last_name,status), employees(display_name,active))').order('updated_at', { ascending: false });
     if (!direction) q = q.eq('owner_id', uid);
     const reads = must(await db.from('confidential_reads').select('*').eq('user_id', uid));
     res.json({ direction, conversations: must(await q).map(c => {
