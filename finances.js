@@ -1,62 +1,83 @@
-const $ = s => document.querySelector(s), A = '/api/finances';
-const money = c => (c / 100).toLocaleString('fr-FR', { minimumFractionDigits: 2 }) + ' $';
-const day = d => d.split('-').reverse().join('/');
-const el = (tag, ...kids) => { const n = document.createElement(tag); n.append(...kids); return n; };
-const options = (s, list) => s.replaceChildren(...list.map(([v, t]) => new Option(t, v)));
-async function api(url, body) {
-  const r = await fetch(url, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  if (r.status === 401) location.href = '/';
-  const d = await r.json(); if (!r.ok) throw new Error(d.error); return d;
-}
-const fail = e => { $('#msg').textContent = e.message; };
-const action = (label, id, status) => {
-  const b = el('button', label);
-  b.onclick = () => confirm(`${label} cette facture ?`) && api(`${A}/invoices/${id}/status`, { status }).then(load).catch(fail);
-  return b;
-};
-async function load() {
-  const d = await api(A), today = new Date().toLocaleDateString('sv-SE');
-  $('#msg').textContent = d.invoices.length ? '' : 'Aucune facture pour le moment.';
-  $('#list').replaceChildren(...d.invoices.map(i => {
-    const late = i.status === 'En attente' && i.due_on < today;
-    const info = el('span', `${i.number}, ${i.characters.first_name} ${i.characters.last_name} : ${i.label}`, el('br'),
-      el('small', `${money(i.total_cents)} (frais : ${money(i.extra_cents)}), émise le ${day(i.issued_on)}, échéance ${day(i.due_on)}, ${late ? 'En retard' : i.status}`));
-    for (const x of i.invoice_items) info.append(el('br'), el('small', `• ${x.label} : ${money(x.amount_cents)}`));
-    for (const p of i.payments) info.append(el('br'), el('small', `Payé ${money(p.amount_cents)} le ${day(p.paid_on)} (${p.method}${p.reference ? `, ${p.reference}` : ''})`));
-    info.append(el('br'), Object.assign(el('a', 'Voir et imprimer'), { href: `facture.html?id=${i.id}` }));
-    return el('li', info, el('span', ...(d.manage && i.status === 'Brouillon' ? [action('Émettre', i.id, 'En attente'), ' '] : []),
-      ...(d.manage && ['Brouillon', 'En attente'].includes(i.status) ? [action('Annuler', i.id, 'Annulée')] : [])));
+import express from 'express';
+import { raw, store, send } from './fichiers.js';
+
+export default function finances({ db, must, log, wrap, auth }) {
+  const r = express.Router(); r.use(auth);
+  const fail = (res, error, code = 400) => res.status(code).json({ error });
+  r.use(wrap(async (req, res, next) => {
+    const uid = req.session.uid;
+    const ceo = req.pro !== false && must(await db.from('users').select('is_ceo').eq('id', uid).single()).is_ceo;
+    const emp = req.pro === false ? null : must(await db.from('employees').select('employee_roles(roles(active,role_permissions(permission_code)))').eq('user_id', uid).eq('active', true).maybeSingle());
+    req.me = { uid, manage: ceo || !!emp?.employee_roles.some(x => x.roles.active && x.roles.role_permissions.some(p => p.permission_code === 'manage_finances')) };
+    next();
   }));
-  $('#admin').hidden = !d.manage;
-  if (!d.manage) return;
-  const s = d.summary, row = (a, b) => el('li', el('span', a), el('strong', b));
-  $('#summary').replaceChildren(row('Solde', money(s.income - s.spent)), row('Encaissé', money(s.income)), row('Dépenses', money(s.spent)), row('Impayés', money(s.unpaid)),
-    ...s.months.map(m => row(m.month.split('-').reverse().join('/'), `+ ${money(m.income)} / - ${money(m.spent)}`)));
-  // Graphique : encaissements et dépenses par mois, du plus ancien au plus récent.
-  const top = Math.max(1, ...s.months.flatMap(m => [m.income, m.spent]));
-  const bar = (value, cls) => { const b = el('i'); b.className = cls; b.style.height = `${Math.round(value / top * 100)}%`; b.title = money(value); return b; };
-  $('#chart').replaceChildren(...(s.months.length ? [el('h2', 'Évolution mensuelle'), el('p', 'Bleu : encaissements. Or : dépenses.'),
-    Object.assign(el('div', ...[...s.months].reverse().map(m => el('figure', el('div', bar(m.income, 'in'), bar(m.spent, 'out')), el('figcaption', m.month.split('-').reverse().join('/'))))), { className: 'bars' })] : []));
-  const f = $('#invoices'), cases = () => options(f.elements.case_id, [['', 'Aucun'], ...d.cases.filter(c => c.character_id === f.elements.character_id.value).map(c => [c.id, c.reference])]);
-  options(f.elements.character_id, d.characters.map(c => [c.id, `${c.first_name} ${c.last_name}`]));
-  f.elements.character_id.onchange = cases; cases();
-  options($('#payments').elements.invoice_id, d.invoices.filter(i => i.status === 'En attente').map(i => [i.id, `${i.number} (${money(i.total_cents)})`]));
-  $('#spent').replaceChildren(...d.expenses.map(x => {
-    const li = row(`${day(x.spent_on)}, ${x.category} : ${x.label}`, money(x.amount_cents));
-    if (x.file_name) li.firstChild.append(' ', Object.assign(el('a', '(justificatif)'), { href: `${A}/expenses/${x.id}/file` }));
-    return li;
+  r.get('/', wrap(async (req, res) => {
+    const { uid, manage } = req.me;
+    let q = db.from('invoices').select('*,characters!inner(user_id,first_name,last_name),invoice_items(label,amount_cents),payments(amount_cents,paid_on,method,reference)').order('number', { ascending: false });
+    if (!manage) q = q.eq('characters.user_id', uid).neq('status', 'Brouillon');
+    if (!manage && req.session.cid) q = q.eq('character_id', req.session.cid);
+    const out = { manage, invoices: must(await q) };
+    if (manage) Object.assign(out, { summary: must(await db.rpc('finance_summary')),
+      characters: must(await db.from('characters').select('id,first_name,last_name').eq('status', 'active').order('last_name')),
+      cases: must(await db.from('legal_cases').select('id,reference,character_id')),
+      expenses: must(await db.from('expenses').select('*').order('spent_on', { ascending: false }).limit(50)) });
+    res.json(out);
   }));
+  // Tout ce qui suit est réservé à la permission manage_finances.
+  r.use((req, res, next) => req.me.manage ? next() : fail(res, 'Accès réservé aux finances.', 403));
+  const cents = v => { const n = Math.round(Number(String(v ?? '').replace(',', '.')) * 100); return Number.isSafeInteger(n) && n >= 0 && n <= 1e12 ? n : null; };
+  const text = v => { const s = String(v ?? '').trim(); return s && s.length <= 500 ? s : null; };
+  const date = v => /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) ? v : null;
+  const save = (path, action, build) => r.post(path, wrap(async (req, res) => {
+    const [table, row] = await build(req);
+    if (!row) return fail(res, 'Vérifiez les champs et les montants.');
+    const { data, error } = await db.from(table).insert({ ...row, author_id: req.me.uid }).select('id').single();
+    if (error?.code === '23514') return fail(res, 'Refusé : la facture doit être en attente et le montant ne pas dépasser le reste dû.', 409);
+    must({ data, error });
+    await log(req.me.uid, action, data.id);
+    res.status(201).json({ ok: true, id: data.id });
+  }));
+  // Une ligne par prestation : « Description | montant ». Les honoraires sont leur somme.
+  r.post('/invoices', wrap(async (req, res) => {
+    const b = req.body, extra = cents(b.extra || 0), label = text(b.label), due = date(b.due_on);
+    const items = String(b.lines ?? '').split('\n').map(l => l.trim()).filter(Boolean).map(l => {
+      const cut = l.lastIndexOf('|');
+      return { label: cut > 0 ? text(l.slice(0, cut)) : null, amount_cents: cents(l.slice(cut + 1).replace(/[\s$]/g, '')) };
+    });
+    const fees = items.reduce((n, i) => n + (i.amount_cents ?? 0), 0);
+    const c = b.case_id ? must(await db.from('legal_cases').select('id').eq('id', b.case_id).eq('character_id', b.character_id).maybeSingle()) : null;
+    if (!items.length || items.length > 30 || items.some(i => !i.label || !i.amount_cents) || extra === null || !label || !due || !b.character_id || (b.case_id && !c))
+      return fail(res, 'Vérifiez les champs. Une ligne par prestation : Description | montant.');
+    const inv = must(await db.from('invoices').insert({ character_id: b.character_id, case_id: c?.id ?? null, label, fees_cents: fees, extra_cents: extra, due_on: due, author_id: req.me.uid }).select('id').single());
+    const { error } = await db.from('invoice_items').insert(items.map(i => ({ ...i, invoice_id: inv.id })));
+    if (error) { must(await db.from('invoices').delete().eq('id', inv.id)); throw error; }
+    await log(req.me.uid, 'facture_creee', inv.id);
+    res.status(201).json({ ok: true });
+  }));
+  r.post('/expenses/:id/file', raw, wrap(async (req, res) => {
+    const file = await store(db, must, req, 'depenses');
+    if (!file) return fail(res, 'Justificatif refusé (PDF, PNG, JPG, DOCX, XLSX, 10 Mo maximum).');
+    const rows = must(await db.from('expenses').update({ file_path: file.file_path, file_name: file.file_name }).eq('id', req.params.id).select('id'));
+    if (!rows.length) return fail(res, 'Dépense introuvable.', 404);
+    res.status(201).json({ ok: true });
+  }));
+  r.get('/expenses/:id/file', wrap(async (req, res) =>
+    send(db, must, res, must(await db.from('expenses').select('file_path,file_name').eq('id', req.params.id).maybeSingle()))));
+  save('/payments', 'paiement_enregistre', ({ body: b }) => {
+    const amount = cents(b.amount), method = text(b.method);
+    return ['payments', amount && method && b.invoice_id ? { invoice_id: b.invoice_id, amount_cents: amount, method, reference: text(b.reference) } : null];
+  });
+  save('/expenses', 'depense_ajoutee', ({ body: b }) => {
+    const amount = cents(b.amount), category = text(b.category), label = text(b.label), spent = date(b.spent_on);
+    return ['expenses', amount && category && label && spent ? { category, label, amount_cents: amount, spent_on: spent } : null];
+  });
+  r.post('/invoices/:id/status', wrap(async (req, res) => {
+    const { status } = req.body, from = status === 'En attente' ? ['Brouillon'] : status === 'Annulée' ? ['Brouillon', 'En attente'] : null;
+    if (!from) return fail(res, 'Statut invalide.');
+    const rows = must(await db.from('invoices').update({ status }).eq('id', req.params.id).in('status', from).select('id'));
+    if (!rows.length) return fail(res, 'Changement impossible pour cette facture.', 409);
+    await log(req.me.uid, 'facture_statut', `${req.params.id} ${status}`);
+    res.json({ ok: true });
+  }));
+  return r;
 }
-for (const form of document.querySelectorAll('form')) form.onsubmit = async e => {
-  e.preventDefault(); const button = form.querySelector('button'); button.disabled = true;
-  try {
-    const { receipt, ...data } = Object.fromEntries(new FormData(form));
-    const done = await api(`${A}/${form.id}`, data);
-    if (receipt?.size) {
-      const r = await fetch(`${A}/expenses/${done.id}/file?name=${encodeURIComponent(receipt.name)}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: receipt });
-      if (!r.ok) { form.reset(); await load(); throw new Error('Dépense enregistrée, mais justificatif refusé.'); }
-    }
-    form.reset(); await load(); $('#msg').textContent = 'Enregistré.'; }
-  catch (x) { fail(x); } finally { button.disabled = false; }
-};
-load().catch(fail);

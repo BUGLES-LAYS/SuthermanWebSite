@@ -1,56 +1,85 @@
-const $ = s => document.querySelector(s), A = '/api/espaces';
-const el = (tag, ...kids) => { const n = document.createElement(tag); n.append(...kids); return n; };
-const fail = e => { $('#msg').textContent = e.message; };
-async function api(url, method = 'GET', body) {
-  const file = body instanceof Blob;
-  const r = await fetch(url, { method, headers: body && { 'Content-Type': file ? 'application/octet-stream' : 'application/json' }, body: body && (file ? body : JSON.stringify(body)) });
-  if (r.status === 401) location.href = '/';
-  const d = await r.json(); if (!r.ok) throw new Error(d.error); return d;
+import express from 'express';
+import { raw, store, send } from './fichiers.js';
+
+export default function espaces({ db, must, log, wrap, auth }) {
+  const r = express.Router(); r.use(auth);
+  const fail = (res, error, code = 403) => res.status(code).json({ error });
+  const nom = v => { const s = String(v ?? '').trim(); return s && s.length <= 80 ? s : null; };
+  r.use(wrap(async (req, res, next) => {
+    const uid = req.session.uid;
+    const ceo = req.pro !== false && must(await db.from('users').select('is_ceo').eq('id', uid).single()).is_ceo;
+    const emp = req.pro === false ? null : must(await db.from('employees').select('employee_roles(roles(active,role_permissions(permission_code)))').eq('user_id', uid).eq('active', true).maybeSingle());
+    const can = p => ceo || !!emp?.employee_roles.some(x => x.roles.active && x.roles.role_permissions.some(y => y.permission_code === p));
+    req.me = { uid, gerer: can('manage_clients'), factures: can('manage_finances') };
+    next();
+  }));
+  const SEL = 'id,name,closed,space_members(character_id,characters(user_id,first_name,last_name)),space_invoices(id,name,paid,created_at)';
+  const membre = (me, s) => s.space_members.some(m => m.characters.user_id === me.uid);
+  // Un membre ne voit que ses espaces ouverts ; le personnel autorisé les voit tous.
+  const visible = (me, s) => me.gerer || me.factures || (!s.closed && membre(me, s));
+  r.get('/', wrap(async (req, res) => {
+    const { gerer, factures } = req.me;
+    const all = must(await db.from('client_spaces').select(SEL).order('name'));
+    res.json({ gerer, factures,
+      spaces: all.filter(s => visible(req.me, s)).map(s => ({ id: s.id, name: s.name, closed: s.closed, invoices: s.space_invoices,
+        members: s.space_members.map(m => ({ id: m.character_id, name: `${m.characters.first_name} ${m.characters.last_name}` })) })),
+      characters: gerer ? must(await db.from('characters').select('id,first_name,last_name').eq('status', 'active').order('last_name')) : [] });
+  }));
+  const gerer = (req, res, next) => req.me.gerer ? next() : fail(res, 'Permission manage_clients requise.');
+  const facturer = (req, res, next) => req.me.factures ? next() : fail(res, 'Permission manage_finances requise.');
+  r.post('/', gerer, wrap(async (req, res) => {
+    const name = nom(req.body.name);
+    if (!name) return fail(res, 'Nom obligatoire (80 caractères maximum).', 400);
+    must(await db.from('client_spaces').insert({ name }));
+    await log(req.me.uid, 'espace_cree', name);
+    res.status(201).json({ ok: true });
+  }));
+  r.post('/:id', gerer, wrap(async (req, res) => {
+    const patch = typeof req.body.closed === 'boolean' ? { closed: req.body.closed } : nom(req.body.name) ? { name: nom(req.body.name) } : null;
+    if (!patch) return fail(res, 'Modification invalide.', 400);
+    must(await db.from('client_spaces').update(patch).eq('id', req.params.id));
+    await log(req.me.uid, 'espace_modifie', req.params.id);
+    res.json({ ok: true });
+  }));
+  r.post('/:id/membres', gerer, wrap(async (req, res) => {
+    if (!req.body.character_id) return fail(res, 'Choisissez une personne.', 400);
+    must(await db.from('space_members').upsert({ space_id: req.params.id, character_id: req.body.character_id }, { onConflict: 'space_id,character_id', ignoreDuplicates: true }));
+    await log(req.me.uid, 'espace_membre_ajoute', req.params.id);
+    res.json({ ok: true });
+  }));
+  r.delete('/:id/membres/:cid', gerer, wrap(async (req, res) => {
+    must(await db.from('space_members').delete().eq('space_id', req.params.id).eq('character_id', req.params.cid));
+    await log(req.me.uid, 'espace_membre_retire', req.params.id);
+    res.json({ ok: true });
+  }));
+  r.post('/:id/factures', facturer, raw, wrap(async (req, res) => {
+    const name = nom(req.query.titre);
+    if (!name || !/\.pdf$/i.test(String(req.query.name ?? ''))) return fail(res, 'Un nom et un fichier PDF sont obligatoires.', 400);
+    const file = await store(db, must, req, 'factures');
+    if (!file) return fail(res, 'PDF refusé (10 Mo maximum).', 400);
+    must(await db.from('space_invoices').insert({ space_id: req.params.id, name, file_path: file.file_path, file_name: file.file_name }));
+    const s = must(await db.from('client_spaces').select(SEL).eq('id', req.params.id).single());
+    const users = [...new Set(s.space_members.map(m => m.characters.user_id))];
+    if (users.length && !s.closed) must(await db.from('notifications').insert(users.map(user_id => ({ user_id, label: `Nouvelle facture : ${name}`, link: '/espaces.html' }))));
+    await log(req.me.uid, 'facture_pdf_ajoutee', name);
+    res.status(201).json({ ok: true });
+  }));
+  r.post('/factures/:id', facturer, wrap(async (req, res) => {
+    must(await db.from('space_invoices').update({ paid: req.body.paid === true }).eq('id', req.params.id));
+    await log(req.me.uid, 'facture_pdf_statut', `${req.params.id} ${req.body.paid === true ? 'payée' : 'impayée'}`);
+    res.json({ ok: true });
+  }));
+  r.delete('/factures/:id', facturer, wrap(async (req, res) => {
+    const rows = must(await db.from('space_invoices').delete().eq('id', req.params.id).select('file_path'));
+    if (rows.length) must(await db.storage.from('pieces').remove(rows.map(x => x.file_path)));
+    await log(req.me.uid, 'facture_pdf_supprimee', req.params.id);
+    res.json({ ok: true });
+  }));
+  r.get('/factures/:id/fichier', wrap(async (req, res) => {
+    const f = must(await db.from('space_invoices').select('space_id,file_path,file_name').eq('id', req.params.id).maybeSingle());
+    const s = f && must(await db.from('client_spaces').select(SEL).eq('id', f.space_id).single());
+    if (!s || !visible(req.me, s)) return fail(res, 'Facture introuvable.', 404);
+    await send(db, must, res, f);
+  }));
+  return r;
 }
-const run = p => p.then(load).catch(fail);
-const btn = (label, action) => { const b = el('button', label); b.type = 'button'; b.onclick = action; return b; };
-const field = (label, input) => { input.setAttribute('aria-label', label); input.placeholder = label; return input; };
-function space(s, d) {
-  const card = el('article', el('h2', s.name, ...(s.closed ? [el('span', 'Fermé')] : [])));
-  card.className = 'espace';
-  card.append(el('h3', 'Personnes'), el('div', ...(s.members.length ? s.members.map(m => {
-    const chip = el('span', m.name); chip.className = 'chip';
-    if (d.gerer) { const x = btn('×', () => confirm(`Retirer ${m.name} ?`) && run(api(`${A}/${s.id}/membres/${m.id}`, 'DELETE'))); x.setAttribute('aria-label', `Retirer ${m.name}`); chip.append(x); }
-    return chip;
-  }) : ['Aucune personne.'])));
-  if (d.gerer) {
-    const select = el('select', ...d.characters.filter(c => !s.members.some(m => m.id === c.id)).map(c => new Option(`${c.first_name} ${c.last_name}`, c.id)));
-    select.setAttribute('aria-label', 'Personne à ajouter');
-    const rename = field('Nouveau nom', el('input')); rename.value = s.name; rename.maxLength = 80;
-    const more = el('details', el('summary', 'Gérer cet espace'));
-    more.append(el('div', select, btn('Ajouter la personne', () => run(api(`${A}/${s.id}/membres`, 'POST', { character_id: select.value })))),
-      el('div', rename, btn('Renommer', () => run(api(`${A}/${s.id}`, 'POST', { name: rename.value }))),
-        btn(s.closed ? 'Rouvrir l’espace' : 'Fermer l’espace', () => confirm(s.closed ? 'Rouvrir cet espace ?' : 'Fermer cet espace ? Ses membres ne le verront plus.') && run(api(`${A}/${s.id}`, 'POST', { closed: !s.closed })))));
-    card.append(more);
-  }
-  card.append(el('h3', 'Factures'), ...(s.invoices.length ? s.invoices.map(f => {
-    const tag = el('span', f.paid ? 'Payée' : 'Impayée'); tag.className = `tag ${f.paid ? 'ok' : 'due'}`;
-    const link = Object.assign(el('a', f.name), { href: `${A}/factures/${f.id}/fichier` });
-    const row = el('div', link, tag); row.className = 'facture';
-    if (d.factures) row.append(btn(f.paid ? 'Marquer impayée' : 'Marquer payée', () => run(api(`${A}/factures/${f.id}`, 'POST', { paid: !f.paid }))),
-      btn('Supprimer', () => confirm('Supprimer cette facture ?') && run(api(`${A}/factures/${f.id}`, 'DELETE'))));
-    return row;
-  }) : [el('p', 'Aucune facture.')]));
-  if (d.factures) {
-    const titre = field('Nom de la facture', el('input')), file = el('input');
-    titre.maxLength = 80; file.type = 'file'; file.accept = '.pdf'; file.setAttribute('aria-label', 'Fichier PDF');
-    card.append(el('div', titre, file, btn('Ajouter la facture', () => {
-      if (!titre.value.trim() || !file.files[0]) return fail(new Error('Donnez un nom et choisissez un PDF.'));
-      run(api(`${A}/${s.id}/factures?titre=${encodeURIComponent(titre.value)}&name=${encodeURIComponent(file.files[0].name)}`, 'POST', file.files[0]));
-    })));
-  }
-  return card;
-}
-async function load() {
-  const d = await api(A);
-  $('#msg').textContent = d.spaces.length ? '' : 'Vous n’avez aucun espace pour le moment.';
-  $('#spaces').replaceChildren(...d.spaces.map(s => space(s, d)));
-  $('#create').hidden = !d.gerer;
-}
-$('#create').onsubmit = e => { e.preventDefault(); const f = e.target; run(api(A, 'POST', Object.fromEntries(new FormData(f))).then(() => f.reset())); };
-load().catch(fail);
